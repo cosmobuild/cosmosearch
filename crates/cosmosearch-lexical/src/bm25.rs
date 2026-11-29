@@ -9,8 +9,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use cosmosearch_core::{
     AllowedRows, Built, BuiltFile, Chunk, Hit, Hits, Index, IndexCause, IndexError, IndexKind,
-    Level, Query, RowSet, SegmentEntry, SegmentFile, SegmentFileName, SegmentId, SegmentSource,
-    Usage,
+    Level, Prefixes, Query, RowSet, SegmentEntry, SegmentFile, SegmentFileName, SegmentId,
+    SegmentSource, Usage,
 };
 use futures_util::{FutureExt, StreamExt, TryStreamExt, future, stream};
 use tantivy::collector::TopDocs;
@@ -55,6 +55,7 @@ const HOT_EXTENSIONS: [&str; 2] = ["fieldnorm", "fast"];
 const FILTER_SCORE: f32 = 0.0;
 const DEFAULT_TOKENIZER: &str = "default";
 const LONGEST_WORD: usize = 40;
+const DEFAULT_PREFIX_TERMS: NonZeroUsize = NonZeroUsize::new(50).expect("50 is not zero");
 
 fn engine(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> IndexError {
     IndexError::Engine(IndexCause::new(source))
@@ -158,6 +159,10 @@ fn names(chunks: &[Chunk]) -> Vec<Option<String>> {
 /// punctuation between them. Every phrase must match, and the other words rank the chunks that
 /// do. A quote without its pair is ignored.
 ///
+/// For a query made with [`Query::with_prefixes`], a word it reads as a prefix stands for the
+/// indexed words it begins, as the analyzer makes them, at most the first
+/// [`Bm25::prefix_terms`] in order across the segments searched.
+///
 /// Words are split on what is not a letter or digit, lower-cased and reduced to their stems in
 /// one language, English unless [`Bm25::stemmed`] names another. [`Bm25::plain`] leaves words
 /// as they are, for text such as code or logs. How words are made is part of the plug-in's
@@ -170,6 +175,7 @@ pub struct Bm25 {
     analyzer: Analyzer,
     name_weight: f32,
     scoring_tasks: NonZeroUsize,
+    prefix_terms: NonZeroUsize,
 }
 
 impl Bm25 {
@@ -195,6 +201,7 @@ impl Bm25 {
             analyzer: Analyzer(None),
             name_weight: DEFAULT_NAME_WEIGHT,
             scoring_tasks: NonZeroUsize::MIN,
+            prefix_terms: DEFAULT_PREFIX_TERMS,
         })
     }
 
@@ -211,6 +218,7 @@ impl Bm25 {
             analyzer: Analyzer(Some(language)),
             name_weight: DEFAULT_NAME_WEIGHT,
             scoring_tasks: NonZeroUsize::MIN,
+            prefix_terms: DEFAULT_PREFIX_TERMS,
         })
     }
 
@@ -231,6 +239,14 @@ impl Bm25 {
     #[must_use]
     pub fn scoring_tasks(mut self, tasks: NonZeroUsize) -> Self {
         self.scoring_tasks = tasks;
+        self
+    }
+
+    /// Sets how many terms a word of a query read as a prefix, with [`Query::with_prefixes`],
+    /// stands for at most: the first in order of those it begins. 50 unless set.
+    #[must_use]
+    pub fn prefix_terms(mut self, terms: NonZeroUsize) -> Self {
+        self.prefix_terms = terms;
         self
     }
 
@@ -402,10 +418,12 @@ fn scoring_nothing(filter: DocPredicateQuery) -> Box<dyn TantivyQuery> {
 }
 
 /// The words of a query: those outside quotes, any of which may match the text or the name,
-/// and each quoted phrase, with every word at its position in the phrase.
+/// and each quoted phrase, with every word at its position in the phrase. A word outside
+/// quotes is the terms it stands for, more than one once a prefix is expanded.
 struct Wanted {
-    loose: Vec<Term>,
-    names: Vec<Term>,
+    words: Vec<Vec<Term>>,
+    prefixes: Vec<usize>,
+    name: Option<Field>,
     name_weight: f32,
     every_word: bool,
     phrases: Vec<Vec<(usize, Term)>>,
@@ -417,6 +435,7 @@ impl Wanted {
         let field = field(&schema, TEXT)?;
         let name = self::field(&schema, NAME)?;
         let mut analyzer = segment.index.tokenizer_for_field(field).map_err(engine)?;
+        let prefix_words = prefix_words(&mut analyzer, query);
         let mut tokens = |text: &str| {
             let mut found = Vec::new();
             analyzer.token_stream(text).process(&mut |token| {
@@ -429,16 +448,18 @@ impl Wanted {
         } else {
             (query.text().to_owned(), Vec::new())
         };
-        let mut loose: Vec<Term> = tokens(&outside).into_iter().map(|(_, term)| term).collect();
-        loose.sort_unstable();
-        loose.dedup();
-        let names = loose
+        let mut words: Vec<Term> = tokens(&outside).into_iter().map(|(_, term)| term).collect();
+        words.sort_unstable();
+        words.dedup();
+        let prefixes = words
             .iter()
-            .filter(|_| name_weight > 0.0)
-            .filter_map(|term| {
-                let value = term.value();
-                value.as_str().map(|word| Term::from_field_text(name, word))
+            .enumerate()
+            .filter(|(_, term)| {
+                term.value()
+                    .as_str()
+                    .is_some_and(|word| prefix_words.contains(word))
             })
+            .map(|(at, _)| at)
             .collect();
         let phrases = quoted
             .into_iter()
@@ -446,26 +467,65 @@ impl Wanted {
             .filter(|phrase| !phrase.is_empty())
             .collect();
         Ok(Wanted {
-            loose,
-            names,
+            words: words.into_iter().map(|term| vec![term]).collect(),
+            prefixes,
+            name: (name_weight > 0.0).then_some(name),
             name_weight,
             every_word: query.every_word(),
             phrases,
         })
     }
 
-    fn is_empty(&self) -> bool {
-        self.loose.is_empty() && self.phrases.is_empty()
+    /// Puts in place of each prefix the terms of `segments` it begins, at most `limit` of
+    /// them, the first in order; the prefix's own term is one if a segment holds it.
+    async fn expand(&mut self, segments: &[OpenSegment], limit: usize) -> Result<(), IndexError> {
+        for at in self.prefixes.clone() {
+            let Some(word) = self.words.get_mut(at) else {
+                continue;
+            };
+            let Some(prefix) = word.first().cloned() else {
+                continue;
+            };
+            let reading: Vec<_> = segments
+                .iter()
+                .map(|segment| starting_with(segment, &prefix, limit))
+                .collect();
+            let found: Vec<Vec<Term>> = stream::iter(reading)
+                .buffer_unordered(OPEN_CONCURRENCY)
+                .try_collect()
+                .await?;
+            let mut terms: Vec<Term> = found.into_iter().flatten().collect();
+            terms.sort_unstable();
+            terms.dedup();
+            terms.truncate(limit);
+            *word = terms;
+        }
+        Ok(())
     }
 
-    /// Every distinct word, and whether a phrase needs its positions.
+    /// Whether no chunk can match: no word or phrase at all, or with `every_word`, a word
+    /// that stands for no term.
+    fn matches_nothing(&self) -> bool {
+        (self.words.iter().all(Vec::is_empty) && self.phrases.is_empty())
+            || (self.every_word && self.words.iter().any(Vec::is_empty))
+    }
+
+    fn in_name(&self, term: &Term) -> Option<Term> {
+        let name = self.name?;
+        term.value()
+            .as_str()
+            .map(|word| Term::from_field_text(name, word))
+    }
+
+    /// Every distinct term, and whether a phrase needs its positions.
     fn terms(&self) -> BTreeMap<Term, bool> {
-        let mut terms: BTreeMap<Term, bool> = self
-            .loose
-            .iter()
-            .chain(&self.names)
-            .map(|term| (term.clone(), false))
-            .collect();
+        let mut terms: BTreeMap<Term, bool> = BTreeMap::new();
+        for term in self.words.iter().flatten() {
+            terms.insert(term.clone(), false);
+            if let Some(name) = self.in_name(term) {
+                terms.insert(name, false);
+            }
+        }
         for (_, term) in self.phrases.iter().flatten() {
             terms.insert(term.clone(), true);
         }
@@ -475,33 +535,30 @@ impl Wanted {
     /// The words outside quotes, each matching the text or the name: any
     /// of them, or with `every_word`, all of them.
     fn loose(&self) -> Box<dyn TantivyQuery> {
-        let word = |text: &Term, name: Option<&Term>| -> Box<dyn TantivyQuery> {
-            let in_text = TermQuery::new(text.clone(), IndexRecordOption::WithFreqs);
-            let mut either: Vec<(Occur, Box<dyn TantivyQuery>)> =
-                vec![(Occur::Should, Box::new(in_text))];
-            if let Some(name) = name {
-                let in_name = TermQuery::new(name.clone(), IndexRecordOption::WithFreqs);
-                let weighted = BoostQuery::new(Box::new(in_name), self.name_weight);
-                either.push((Occur::Should, Box::new(weighted)));
-            }
-            Box::new(BooleanQuery::new(either))
-        };
         if self.every_word {
             let all = self
-                .loose
+                .words
                 .iter()
-                .enumerate()
-                .map(|(at, text)| (Occur::Must, word(text, self.names.get(at))))
+                .map(|terms| (Occur::Must, self.any_of(terms)))
                 .collect();
             return Box::new(BooleanQuery::new(all));
         }
+        let mut terms: Vec<Term> = self.words.iter().flatten().cloned().collect();
+        terms.sort_unstable();
+        terms.dedup();
+        self.any_of(&terms)
+    }
+
+    /// A chunk holding any of `terms` in its text or its name.
+    fn any_of(&self, terms: &[Term]) -> Box<dyn TantivyQuery> {
         let text: Box<dyn TantivyQuery> =
-            Box::new(BooleanQuery::new_multiterms_query(self.loose.clone()));
-        if self.names.is_empty() {
+            Box::new(BooleanQuery::new_multiterms_query(terms.to_vec()));
+        let names: Vec<Term> = terms.iter().filter_map(|term| self.in_name(term)).collect();
+        if names.is_empty() {
             return text;
         }
         let name: Box<dyn TantivyQuery> = Box::new(BoostQuery::new(
-            Box::new(BooleanQuery::new_multiterms_query(self.names.clone())),
+            Box::new(BooleanQuery::new_multiterms_query(names)),
             self.name_weight,
         ));
         Box::new(BooleanQuery::new(vec![
@@ -516,7 +573,7 @@ impl Wanted {
             return BooleanQuery::new(vec![(Occur::Must, loose), (Occur::Must, kept)]);
         }
         let mut clauses = Vec::with_capacity(self.phrases.len().saturating_add(2));
-        if !self.loose.is_empty() {
+        if self.words.iter().any(|terms| !terms.is_empty()) {
             let occur = if self.every_word {
                 Occur::Must
             } else {
@@ -533,6 +590,74 @@ impl Wanted {
         }
         clauses.push((Occur::Must, kept));
         BooleanQuery::new(clauses)
+    }
+}
+
+/// The terms of `segment` that begin with `prefix`, at most `limit` of them, the first in
+/// order, reading only the part of the term dictionary that holds them.
+async fn starting_with(
+    segment: &OpenSegment,
+    prefix: &Term,
+    limit: usize,
+) -> Result<Vec<Term>, IndexError> {
+    let value = prefix.value();
+    let Some(start) = value.as_str() else {
+        return Ok(Vec::new());
+    };
+    let mut end = start.as_bytes().to_vec();
+    let Some(last) = end.last_mut() else {
+        return Ok(Vec::new());
+    };
+    *last = last.saturating_add(1);
+    let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
+    let mut found = Vec::new();
+    for reader in segment.searcher.segment_readers() {
+        let inverted = reader.inverted_index(prefix.field()).map_err(engine)?;
+        let mut terms = inverted
+            .terms()
+            .range()
+            .ge(start.as_bytes())
+            .lt(&end)
+            .limit(limit_u64)
+            .into_stream_async()
+            .await
+            .map_err(engine)?;
+        let mut taken = 0;
+        while taken < limit && terms.advance() {
+            if let Ok(word) = std::str::from_utf8(terms.key()) {
+                found.push(Term::from_field_text(prefix.field(), word));
+                taken = taken.saturating_add(1);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The words outside quotes that `query` reads as prefixes, as `analyzer` makes them.
+fn prefix_words(analyzer: &mut TextAnalyzer, query: &Query) -> BTreeSet<String> {
+    let Some(prefixes) = query.prefixes() else {
+        return BTreeSet::new();
+    };
+    let outside = if query.exact_phrases() {
+        split_phrases(query.text()).0
+    } else {
+        query.text().to_owned()
+    };
+    let mut words = Vec::new();
+    analyzer.token_stream(&outside).process(&mut |token| {
+        let chars = outside
+            .get(token.offset_from..token.offset_to)
+            .map_or(0, |word| word.chars().count());
+        words.push((chars, token.text.clone()));
+    });
+    match prefixes {
+        Prefixes::LastWord => words.pop().map(|(_, word)| word).into_iter().collect(),
+        Prefixes::EveryWord { min_chars } => words
+            .into_iter()
+            .filter(|(chars, _)| *chars >= min_chars)
+            .map(|(_, word)| word)
+            .collect(),
+        _ => BTreeSet::new(),
     }
 }
 
@@ -742,11 +867,15 @@ impl Index for Bm25 {
     }
 
     fn search_settings(&self) -> Vec<u64> {
-        vec![u64::from(self.name_weight.to_bits())]
+        vec![
+            u64::from(self.name_weight.to_bits()),
+            u64::try_from(self.prefix_terms.get()).unwrap_or(u64::MAX),
+        ]
     }
 
     fn word_matches(&self, query: &Query, text: &str) -> Option<Vec<Range<usize>>> {
         let mut analyzer = self.analyzer.text_analyzer();
+        let prefixes = prefix_words(&mut analyzer, query);
         let mut wanted = BTreeSet::new();
         analyzer.token_stream(query.text()).process(&mut |token| {
             wanted.insert(token.text.clone());
@@ -754,7 +883,12 @@ impl Index for Bm25 {
         let mut found = Vec::new();
         if !wanted.is_empty() {
             analyzer.token_stream(text).process(&mut |token| {
-                if wanted.contains(&token.text) {
+                let word = token.text.as_str();
+                if wanted.contains(word)
+                    || prefixes
+                        .iter()
+                        .any(|prefix| word.starts_with(prefix.as_str()))
+                {
                     found.push(token.offset_from..token.offset_to);
                 }
             });
@@ -825,8 +959,9 @@ impl Bm25 {
         let Some(first) = opened.first() else {
             return Ok(Hits::default());
         };
-        let wanted = Wanted::of(first, query, self.name_weight)?;
-        if wanted.is_empty() {
+        let mut wanted = Wanted::of(first, query, self.name_weight)?;
+        wanted.expand(&opened, self.prefix_terms.get()).await?;
+        if wanted.matches_nothing() {
             return Ok(Hits::default());
         }
         let terms = wanted.terms();

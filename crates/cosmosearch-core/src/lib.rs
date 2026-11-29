@@ -85,7 +85,8 @@ pub use results::{CachedResults, ResultCache, SearchIdentity, SearchKey, SharedR
 pub use rows::{AllowedRows, RowSet};
 pub use scope::Scope;
 pub use search::{
-    Built, BuiltFile, Hit, Hits, IndexCause, IndexError, Query, SegmentFiles, SegmentSource,
+    Built, BuiltFile, Hit, Hits, IndexCause, IndexError, Prefixes, Query, SegmentFiles,
+    SegmentSource,
 };
 pub use split::text_ranges;
 pub use status::Status;
