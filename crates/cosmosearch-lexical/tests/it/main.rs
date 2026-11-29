@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_trait::async_trait;
 use cosmosearch_core::{
     AllowedRows, BuiltBy, ByteRange, Chunk, ETag, ExtractorProfile, FileSource, Hit, Index,
-    IndexError, IndexKind, Level, Location, Locator, Passage, Query, RowSet, SegmentEntry,
-    SegmentFile, SegmentFileName, SegmentFiles, SegmentId, SegmentSource,
+    IndexError, IndexKind, Level, Location, Locator, Passage, Prefixes, Query, RowSet,
+    SegmentEntry, SegmentFile, SegmentFileName, SegmentFiles, SegmentId, SegmentSource,
 };
 use cosmosearch_lexical::{Bm25, Language};
 use cosmosearch_store::{CreateOutcome, IndexHandle, MemoryStore, MetadataStore};
@@ -709,6 +709,15 @@ async fn a_search_reads_only_a_small_part_of_the_segment() {
     assert_eq!(hits.len(), 5);
     let read = bytes.load(Ordering::SeqCst);
     assert!(read < size / 2, "read {read} of {size} with a phrase");
+    let prefix = Query::new("subject4").with_prefixes(Prefixes::LastWord);
+    let hits = plugin()
+        .search(&source, one, &every_row(one), &prefix, 5)
+        .await
+        .unwrap()
+        .into_hits();
+    assert_eq!(hits.len(), 5);
+    let read = bytes.load(Ordering::SeqCst);
+    assert!(read < size / 2, "read {read} of {size} with a prefix");
 }
 
 #[tokio::test]
@@ -972,4 +981,104 @@ async fn every_word_mode_needs_each_word_in_the_text_or_the_name() {
         .with_exact_phrases()
         .with_every_word();
     assert_eq!(found(phrase_only).await, [0, 2]);
+}
+
+async fn found_sorted(
+    bm25: &Bm25,
+    handle: &IndexHandle,
+    segments: &[SegmentEntry],
+    query: Query,
+) -> Vec<u64> {
+    let mut found = rows(&search_query(bm25, handle, segments, query).await);
+    found.sort_unstable();
+    found
+}
+
+#[tokio::test]
+async fn a_prefix_finds_the_words_it_begins_and_quoted_words_stay_exact() {
+    let handle = index().await;
+    let segment = store_segment(
+        &handle,
+        "s1",
+        &[
+            "two invoices due",
+            "an invoice",
+            "refund in full",
+            "inventory",
+        ],
+    )
+    .await;
+    let segments = std::slice::from_ref(&segment);
+    let bm25 = plugin();
+    let found = |query| found_sorted(&bm25, &handle, segments, query);
+    assert_eq!(found(Query::new("refund invo")).await, [2]);
+    let last = |text: &str| Query::new(text).with_prefixes(Prefixes::LastWord);
+    assert_eq!(found(last("refund invo")).await, [0, 1, 2]);
+    assert_eq!(found(last("invo refund")).await, [2]);
+    assert_eq!(
+        found(last("refund invo").with_every_word()).await,
+        Vec::<u64>::new()
+    );
+    assert_eq!(found(last("due invo").with_every_word()).await, [0]);
+    assert_eq!(
+        found(last("full invo").with_every_word()).await,
+        Vec::<u64>::new()
+    );
+    assert_eq!(
+        found(last("refund xyz").with_every_word()).await,
+        Vec::<u64>::new()
+    );
+    let every =
+        |text: &str, min_chars| Query::new(text).with_prefixes(Prefixes::EveryWord { min_chars });
+    assert_eq!(found(every("inv ref", 3)).await, [0, 1, 2, 3]);
+    assert_eq!(found(every("in ref", 3)).await, [2]);
+    let quoted = every("\"invo\"", 1).with_exact_phrases();
+    assert_eq!(found(quoted).await, Vec::<u64>::new());
+}
+
+#[tokio::test]
+async fn a_prefix_stands_for_at_most_the_first_terms_in_order_across_segments() {
+    let handle = index().await;
+    let plain = Bm25::plain().unwrap();
+    let first = store_segment_by(&plain, &handle, "s1", &["invb", "invc"]).await;
+    let second = store_segment_by(&plain, &handle, "s2", &["inva", "invd"]).await;
+    let segments = [first, second];
+    let query = Query::new("inv").with_prefixes(Prefixes::LastWord);
+    let found = |bm25: Bm25| {
+        let handle = handle.clone();
+        let segments = segments.clone();
+        let query = query.clone();
+        async move {
+            let mut found: Vec<(String, u64)> = search_query(&bm25, &handle, &segments, query)
+                .await
+                .iter()
+                .map(|hit| (hit.segment().to_string(), hit.row()))
+                .collect();
+            found.sort_unstable();
+            found
+        }
+    };
+    let two = plain.clone().prefix_terms(NonZeroUsize::new(2).unwrap());
+    assert_eq!(found(plain.clone()).await.len(), 4);
+    assert_eq!(
+        found(two.clone()).await,
+        [("s1".to_owned(), 0), ("s2".to_owned(), 0)]
+    );
+    assert_ne!(two.search_settings(), plain.search_settings());
+}
+
+#[test]
+fn words_a_prefix_begins_are_marked() {
+    let text = "Invoices and an invoice, not inventory.";
+    let marked = |query: Query| -> Vec<&str> {
+        plugin()
+            .word_matches(&query, text)
+            .unwrap()
+            .into_iter()
+            .map(|range| text.get(range).unwrap())
+            .collect()
+    };
+    let query = Query::new("invoi").with_prefixes(Prefixes::LastWord);
+    assert_eq!(marked(query), ["Invoices", "invoice"]);
+    assert_eq!(marked(Query::new("invoi")), Vec::<&str>::new());
 }

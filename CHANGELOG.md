@@ -10,6 +10,10 @@ All notable changes are listed here. The format follows
 
 - `Snippet::excerpt`: at most N characters of a snippet's passage around its matches, with
   the excerpt's offset in the passage and its own marks (`Excerpt`).
+- `Query::with_prefixes`: the last word (`Prefixes::LastWord`) or every word of at least
+  some characters (`Prefixes::EveryWord`) outside quotes also matches the words it begins,
+  in BM25 and in snippet marks. `Bm25::prefix_terms` caps the terms one prefix stands for,
+  50 unless set.
 
 ## [0.3.0] - 2026-11-27
 

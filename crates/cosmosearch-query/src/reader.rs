@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use cosmosearch_core::{
     CachedResults, ExtractLimits, FileSource, Filter, IndexError, IndexId, IndexKind, Manifest,
-    ManifestVersion, ModelId, Query, Scope, SearchIdentity, SegmentId, ShardId, SharedCache,
-    SharedHeat, SharedPassages, SharedReranker, SharedResults, Signal, SourceRef, Status, Usage,
+    ManifestVersion, ModelId, Prefixes, Query, Scope, SearchIdentity, SegmentId, ShardId,
+    SharedCache, SharedHeat, SharedPassages, SharedReranker, SharedResults, Signal, SourceRef,
+    Status, Usage,
 };
 use cosmosearch_format::FileEntry;
 use cosmosearch_store::{DataStore, IndexHandle, MetadataStore, OpenState};
@@ -804,6 +805,16 @@ impl Reader {
             .text(request.query.text())
             .number(u64::from(request.query.exact_phrases()))
             .number(u64::from(request.query.every_word()))
+            .number(match request.query.prefixes() {
+                None => 0,
+                Some(Prefixes::LastWord) => 1,
+                Some(Prefixes::EveryWord { .. }) => 2,
+                Some(_) => 3,
+            })
+            .number(match request.query.prefixes() {
+                Some(Prefixes::EveryWord { min_chars }) => count(min_chars),
+                _ => 0,
+            })
             .scope(&request.scope)
             .filter(&request.filter)
             .number(request.budget.shards().map_or(u64::MAX, count))

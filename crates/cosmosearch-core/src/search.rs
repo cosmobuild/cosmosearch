@@ -164,6 +164,20 @@ pub struct Query {
     text: String,
     exact_phrases: bool,
     every_word: bool,
+    prefixes: Option<Prefixes>,
+}
+
+/// Which words of a query match every word they begin, so that `invo` finds `invoice`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Prefixes {
+    /// The last word outside quotes, for a query typed as the user types it.
+    LastWord,
+    /// Every word outside quotes of at least `min_chars` characters.
+    EveryWord {
+        /// The fewest characters a word needs to be read as a prefix.
+        min_chars: usize,
+    },
 }
 
 impl Query {
@@ -174,6 +188,7 @@ impl Query {
             text: text.into(),
             exact_phrases: false,
             every_word: false,
+            prefixes: None,
         }
     }
 
@@ -194,6 +209,14 @@ impl Query {
         self
     }
 
+    /// The same query with `prefixes` matching every word they begin, by the keyword plug-ins
+    /// that support it, such as BM25. Words inside quotes stay exact.
+    #[must_use]
+    pub fn with_prefixes(mut self, prefixes: Prefixes) -> Self {
+        self.prefixes = Some(prefixes);
+        self
+    }
+
     /// The text.
     pub fn text(&self) -> &str {
         &self.text
@@ -208,6 +231,11 @@ impl Query {
     pub fn every_word(&self) -> bool {
         self.every_word
     }
+
+    /// Which words match as prefixes, if any.
+    pub fn prefixes(&self) -> Option<Prefixes> {
+        self.prefixes
+    }
 }
 
 impl fmt::Debug for Query {
@@ -216,6 +244,7 @@ impl fmt::Debug for Query {
             .field("text_bytes", &self.text.len())
             .field("exact_phrases", &self.exact_phrases)
             .field("every_word", &self.every_word)
+            .field("prefixes", &self.prefixes)
             .finish()
     }
 }
