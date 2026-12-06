@@ -6,6 +6,8 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-06
+
 ### Added
 
 - `Snippet::excerpt`: at most N characters of a snippet's passage around its matches, with
@@ -155,7 +157,8 @@ The first release.
 
 Requires Rust 1.99 or later.
 
-[Unreleased]: https://github.com/cosmobuild/cosmosearch/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/cosmobuild/cosmosearch/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/cosmobuild/cosmosearch/releases/tag/v0.3.1
 [0.3.0]: https://github.com/cosmobuild/cosmosearch/releases/tag/v0.3.0
 [0.2.0]: https://github.com/cosmobuild/cosmosearch/releases/tag/v0.2.0
 [0.1.0]: https://github.com/cosmobuild/cosmosearch/releases/tag/v0.1.0
