@@ -28,6 +28,7 @@ cosmosearch-indexer = { path = "../cosmosearch-indexer", features = ["test-util"
 cosmosearch-lexical = { path = "../cosmosearch-lexical" }
 proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true

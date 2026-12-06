@@ -22,6 +22,7 @@ mod adapter;
 mod backend;
 mod collection;
 mod commit;
+mod count;
 mod error;
 #[cfg(feature = "test-util")]
 mod fault;
@@ -40,6 +41,7 @@ pub use adapter::ObjectStoreBackend;
 pub use adapter::{S3Options, S3OptionsBuilder};
 pub use backend::{ObjectInfo, ReadStore, WriteStore};
 pub use collection::{CollectionReport, CollectionSettings};
+pub use count::ReadCount;
 pub use error::{BackendError, Error, Result};
 #[cfg(feature = "test-util")]
 pub use fault::{Fault, FaultStore, Op};

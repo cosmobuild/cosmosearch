@@ -1,19 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use cosmosearch_core::{
     ByteRange, Filter, IndexError, IndexId, Level, Manifest, RowSet, Scope, SegmentEntry,
-    SegmentFile, SegmentFileName, SegmentFiles, SegmentId, SegmentSource, ShardEntry, Usage,
+    SegmentFile, SegmentFileName, SegmentFiles, SegmentId, SegmentSource, ShardEntry,
 };
 use cosmosearch_format::{
     ChunkGroup, ChunkIndex, ChunkRecord, FileEntry, FileGroup, FileIndex, FileTable, TRAILER_BYTES,
     TextGroup, TextIndex,
 };
-use cosmosearch_store::IndexHandle;
+use cosmosearch_store::{IndexHandle, ReadCount};
 use tokio::sync::watch;
 
 use crate::Result;
@@ -25,32 +24,10 @@ const CHUNKS_PREFIX: &str = "chunks-";
 const TEXT_PREFIX: &str = "text-";
 const TAIL_GUESS: u64 = 64 * 1024;
 
-/// Counts the object reads of one call and the bytes they returned.
-#[derive(Debug, Default)]
-pub(crate) struct Counter {
-    reads: AtomicU64,
-    bytes: AtomicU64,
-}
-
-impl Counter {
-    pub(crate) fn record(&self, bytes: usize) {
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-        self.bytes.fetch_add(bytes, Ordering::Relaxed);
-    }
-
-    pub(crate) fn usage(&self) -> Usage {
-        Usage::of_reads(
-            self.reads.load(Ordering::Relaxed),
-            self.bytes.load(Ordering::Relaxed),
-        )
-    }
-}
-
 #[derive(Debug)]
 struct Counted {
     index: IndexHandle,
-    counter: Arc<Counter>,
+    counter: ReadCount,
 }
 
 #[async_trait]
@@ -319,13 +296,17 @@ impl Tables {
 pub(crate) struct Loader<'a> {
     index: IndexHandle,
     source: SegmentSource,
-    counter: Arc<Counter>,
+    counter: ReadCount,
     tables: &'a Tables,
 }
 
 impl<'a> Loader<'a> {
-    pub(crate) fn new(index: &IndexHandle, tables: &'a Tables, cache: Option<CacheView>) -> Self {
-        let counter = Arc::new(Counter::default());
+    pub(crate) fn new(
+        index: &IndexHandle,
+        tables: &'a Tables,
+        cache: Option<CacheView>,
+        counter: ReadCount,
+    ) -> Self {
         Loader {
             index: index.clone(),
             source: source(index, &counter, cache),
@@ -339,7 +320,7 @@ impl<'a> Loader<'a> {
         Loader {
             index: self.index.clone(),
             source: source(&self.index, &self.counter, cache),
-            counter: Arc::clone(&self.counter),
+            counter: self.counter.clone(),
             tables: self.tables,
         }
     }
@@ -350,7 +331,7 @@ impl<'a> Loader<'a> {
     }
 
     /// The counter this call's reads go to.
-    pub(crate) fn counter(&self) -> &Counter {
+    pub(crate) fn counter(&self) -> &ReadCount {
         &self.counter
     }
 
@@ -774,10 +755,10 @@ async fn settled<T>(receiver: &mut watch::Receiver<Option<Arc<T>>>) -> Option<Ar
         .and_then(|sent| sent.clone())
 }
 
-fn source(index: &IndexHandle, counter: &Arc<Counter>, cache: Option<CacheView>) -> SegmentSource {
+fn source(index: &IndexHandle, counter: &ReadCount, cache: Option<CacheView>) -> SegmentSource {
     let store = SegmentSource::new(Counted {
         index: index.clone(),
-        counter: Arc::clone(counter),
+        counter: counter.clone(),
     });
     match cache {
         Some(view) => SegmentSource::new(Cached { store, view }),

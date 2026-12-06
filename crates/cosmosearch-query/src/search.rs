@@ -207,10 +207,11 @@ impl SearchResults {
         }
     }
 
-    /// These results as a result cache gives them back: nothing was read for them.
-    pub(crate) fn to_cached(&self) -> Self {
+    /// These results as a result cache gives them back, with only the reads of a refresh
+    /// before it, `refresh`.
+    pub(crate) fn to_cached(&self, refresh: Usage) -> Self {
         SearchResults {
-            usage: Usage::new(),
+            usage: refresh,
             cached: true,
             ..self.clone()
         }
@@ -296,8 +297,8 @@ impl SearchResults {
         &self.reranking
     }
 
-    /// What the search read from storage, and the tokens a reranker read; nothing for results
-    /// that came from a result cache.
+    /// What the search read from storage, a refresh before it included, and the tokens a
+    /// reranker read. For results from a result cache, only the refresh's reads.
     pub fn usage(&self) -> Usage {
         self.usage
     }

@@ -17,6 +17,15 @@ All notable changes are listed here. The format follows
 - `Query::without_stopwords`: BM25 leaves the common words of its language out of a query's
   words outside quotes. Words in phrases, and the last word when read as a prefix, are
   kept; indexes are unchanged.
+- Debug-level `tracing` spans for each stage of a call, `refresh`, `lookup`, `rerank` and
+  `passages`, recording its requests and bytes, and for `rerank` its tokens.
+- `ReadCount`, with `MetadataStore::counting` and `IndexHandle::counting`, counts the
+  reads made through a store.
+
+### Changed
+
+- A call's usage counts the reads of a refresh before it, and a search answered by the
+  result cache reports them instead of nothing.
 
 ## [0.3.0] - 2026-11-27
 

@@ -9,9 +9,10 @@ use cosmosearch_core::{
     Status, Usage,
 };
 use cosmosearch_format::FileEntry;
-use cosmosearch_store::{DataStore, IndexHandle, MetadataStore, OpenState};
+use cosmosearch_store::{DataStore, IndexHandle, MetadataStore, OpenState, ReadCount};
 use tokio::time;
-use tracing::warn;
+use tracing::field::Empty;
+use tracing::{Instrument, Span, debug_span, warn};
 
 use crate::boost;
 use crate::cached::{CacheView, CachedFiles};
@@ -292,20 +293,34 @@ impl Reader {
     /// [`Error::MissingPlugins`] if the newest manifest needs a plug-in this
     /// reader lacks, in which case it keeps its snapshot, and [`Error::Store`] if the store fails.
     pub async fn refresh(&self) -> Result<ManifestVersion> {
-        self.check_index().await?;
-        let head = self.index.head().await?.ok_or(Error::Incomplete)?;
-        check_plugins(&self.plugins, &head)?;
-        let files = cached_files(&self.options, self.index.id(), &head);
-        let mut state = self.state();
-        if head.version() >= state.manifest.version() {
-            state.manifest = Arc::new(head);
-            state.files = files;
-        }
-        state.refreshed_at = Instant::now();
-        let current = Arc::clone(&state.manifest);
-        drop(state);
-        self.tables.retain(&current);
-        Ok(current.version())
+        self.refresh_counted(&ReadCount::default()).await
+    }
+
+    /// Refreshes as [`Reader::refresh`] does, counting its reads in `count`.
+    async fn refresh_counted(&self, count: &ReadCount) -> Result<ManifestVersion> {
+        let span = debug_span!("refresh", requests = Empty, bytes = Empty);
+        let refresh = async {
+            self.check_index(count).await?;
+            let head = self
+                .index
+                .counting(count)
+                .head()
+                .await?
+                .ok_or(Error::Incomplete)?;
+            check_plugins(&self.plugins, &head)?;
+            let files = cached_files(&self.options, self.index.id(), &head);
+            let mut state = self.state();
+            if head.version() >= state.manifest.version() {
+                state.manifest = Arc::new(head);
+                state.files = files;
+            }
+            state.refreshed_at = Instant::now();
+            let current = Arc::clone(&state.manifest);
+            drop(state);
+            self.tables.retain(&current);
+            Ok(current.version())
+        };
+        stage(span, count, refresh).await
     }
 
     /// Finds the best passages for `request` among the files in its scope that pass its
@@ -334,7 +349,8 @@ impl Reader {
             .budget
             .time()
             .and_then(|limit| time::Instant::now().checked_add(limit));
-        let (mut manifest, cache) = self.snapshot_for_call(deadline).await?;
+        let count = ReadCount::default();
+        let (mut manifest, cache) = self.snapshot_for_call(deadline, &count).await?;
         let identity = self.identity(request);
         let SearchRequest {
             query,
@@ -344,11 +360,11 @@ impl Reader {
             ..
         } = request;
         let limit = *limit;
-        if let Some(found) = self.cached(identity.as_ref(), &manifest) {
+        if let Some(found) = self.cached(identity.as_ref(), &manifest, count.usage()) {
             self.record_search(&manifest, &found);
             return Ok(found);
         }
-        let mut loader = Loader::new(&self.index, &self.tables, cache);
+        let mut loader = Loader::new(&self.index, &self.tables, cache, count);
         let fused = if self.reranker(limit).is_some() {
             limit.max(self.options.shortlist)
         } else {
@@ -360,20 +376,18 @@ impl Reader {
         let mut index_checked = false;
         let mut spent = Usage::new();
         loop {
-            let attempt = deadline::within(
-                deadline,
-                search::run(
-                    &loader,
-                    &self.plugins,
-                    &manifest,
-                    &reached.open,
-                    request,
-                    fused,
-                    &self.options.fusion,
-                    &mut spent,
-                ),
-            )
-            .await;
+            let lookup = search::run(
+                &loader,
+                &self.plugins,
+                &manifest,
+                &reached.open,
+                request,
+                fused,
+                &self.options.fusion,
+                &mut spent,
+            );
+            let span = debug_span!("lookup", requests = Empty, bytes = Empty);
+            let attempt = deadline::within(deadline, stage(span, loader.counter(), lookup)).await;
             let Some(attempt) = attempt else {
                 return Ok(self.out_of_time(&manifest, &loader, spent, reached));
             };
@@ -403,7 +417,8 @@ impl Reader {
             };
             if !refreshed {
                 refreshed = true;
-                let refresh = deadline::within(deadline, self.refresh()).await;
+                let refresh =
+                    deadline::within(deadline, self.refresh_counted(loader.counter())).await;
                 if refresh.transpose()?.is_none() {
                     return Ok(self.out_of_time(&manifest, &loader, spent, reached));
                 }
@@ -415,7 +430,7 @@ impl Reader {
             }
             if !index_checked {
                 index_checked = true;
-                let check = deadline::within(deadline, self.check_index()).await;
+                let check = deadline::within(deadline, self.check_index(loader.counter())).await;
                 if check.transpose()?.is_none() {
                     return Ok(self.out_of_time(&manifest, &loader, spent, reached));
                 }
@@ -463,9 +478,14 @@ impl Reader {
         deadline: Option<time::Instant>,
     ) -> Result<(Vec<SearchHit>, Reranking, Usage, bool)> {
         let shortlist = self.options.shortlist;
+        let count = passages.counter().clone();
         let (mut hits, reranking, tokens) = match self.reranker(limit) {
             Some(reranker) => {
-                rerank::run(passages, reranker, query, hits, shortlist, deadline).await?
+                let span = debug_span!("rerank", requests = Empty, bytes = Empty, tokens = Empty);
+                let rerank = rerank::run(passages, reranker, query, hits, shortlist, deadline);
+                let (hits, reranking, tokens) = stage(span.clone(), &count, rerank).await?;
+                span.record("tokens", tokens.tokens());
+                (hits, reranking, tokens)
             }
             None => (hits, Reranking::Off, Usage::new()),
         };
@@ -479,7 +499,8 @@ impl Reader {
             hits.extend(rest);
         }
         hits.truncate(limit);
-        let snippets = self.add_snippets(passages, query, &mut hits);
+        let span = debug_span!("passages", requests = Empty, bytes = Empty);
+        let snippets = stage(span, &count, self.add_snippets(passages, query, &mut hits));
         let snipped = deadline::within(deadline, snippets).await.is_some();
         let completed = snipped && !matches!(reranking, Reranking::OutOfTime);
         Ok((hits, reranking, tokens, completed))
@@ -610,8 +631,9 @@ impl Reader {
         if access.is_some_and(|access| !access.scope.contains(key)) {
             return Ok(None);
         }
-        let (mut manifest, cache) = self.snapshot_for_call(None).await?;
-        let mut loader = Loader::new(&self.index, &self.tables, cache);
+        let count = ReadCount::default();
+        let (mut manifest, cache) = self.snapshot_for_call(None, &count).await?;
+        let mut loader = Loader::new(&self.index, &self.tables, cache, count);
         let mut refreshed = false;
         loop {
             let Some((shard_id, shard)) = manifest.shard_for(key) else {
@@ -629,13 +651,13 @@ impl Reader {
                 Err(Error::Index(IndexError::MissingSegment { segment })) if !refreshed => {
                     warn!(segment = %segment, "a segment is missing, so the reader refreshes");
                     refreshed = true;
-                    self.refresh().await?;
+                    self.refresh_counted(loader.counter()).await?;
                     let cache;
                     (manifest, cache) = self.snapshot();
                     loader = loader.rebind(cache);
                 }
                 Err(Error::Index(IndexError::MissingSegment { .. })) => {
-                    self.check_index().await?;
+                    self.check_index(loader.counter()).await?;
                     return Err(Error::ShardUnread {
                         shard: shard_id.clone(),
                     });
@@ -687,12 +709,15 @@ impl Reader {
     }
 
     async fn read_target(&self, target: Target<'_>, access: Option<Access<'_>>) -> Result<Reading> {
-        let (mut manifest, cache) = self.snapshot_for_call(None).await?;
-        let mut loader = Loader::new(&self.index, &self.tables, cache);
+        let count = ReadCount::default();
+        let (mut manifest, cache) = self.snapshot_for_call(None, &count).await?;
+        let mut loader = Loader::new(&self.index, &self.tables, cache, count);
         let mut refreshed = false;
         loop {
             let sources = self.sources(&loader);
-            match read::run(sources, &manifest, target, access).await {
+            let span = debug_span!("passages", requests = Empty, bytes = Empty);
+            let read = read::run(sources, &manifest, target, access);
+            match stage(span, loader.counter(), read).await {
                 Ok(chunks) => {
                     if let Some((shard, _)) = manifest.shard_for(target.key()) {
                         self.record(Signal::Read, &[shard]);
@@ -702,13 +727,13 @@ impl Reader {
                 Err(Error::Index(IndexError::MissingSegment { segment })) if !refreshed => {
                     warn!(segment = %segment, "a segment is missing, so the reader refreshes");
                     refreshed = true;
-                    self.refresh().await?;
+                    self.refresh_counted(loader.counter()).await?;
                     let cache;
                     (manifest, cache) = self.snapshot();
                     loader = loader.rebind(cache);
                 }
                 Err(Error::Index(IndexError::MissingSegment { .. })) => {
-                    self.check_index().await?;
+                    self.check_index(loader.counter()).await?;
                     let shard = manifest.shard_for(target.key()).map(|(id, _)| id.clone());
                     return Err(match shard {
                         Some(shard) => Error::ShardUnread { shard },
@@ -769,10 +794,13 @@ impl Reader {
         &self,
         identity: Option<&SearchIdentity>,
         manifest: &Manifest,
+        refresh: Usage,
     ) -> Option<SearchResults> {
         let key = identity?.key(self.index.id(), manifest.version());
         let found = self.options.results.as_ref()?.get().get(&key)?;
-        found.get::<SearchResults>().map(SearchResults::to_cached)
+        found
+            .get::<SearchResults>()
+            .map(|found| found.to_cached(refresh))
     }
 
     /// Keeps `found` in the result cache, unless a later search could do better: one with a
@@ -917,10 +945,11 @@ impl Reader {
     async fn snapshot_for_call(
         &self,
         deadline: Option<time::Instant>,
+        count: &ReadCount,
     ) -> Result<(Arc<Manifest>, Option<CacheView>)> {
         self.check_gone()?;
         if self.claim_refresh() {
-            match deadline::within(deadline, self.refresh()).await {
+            match deadline::within(deadline, self.refresh_counted(count)).await {
                 None => {
                     warn!(
                         "a refresh on the interval ran out of time, so the call uses the snapshot held"
@@ -976,8 +1005,8 @@ impl Reader {
     }
 
     /// Checks that `INDEX` still names this reader's index, and remembers it if not.
-    async fn check_index(&self) -> Result<()> {
-        let gone = match self.metadata.current_index().await? {
+    async fn check_index(&self, count: &ReadCount) -> Result<()> {
+        let gone = match self.metadata.counting(count).current_index().await? {
             Some(found) if &found == self.index.id() => return Ok(()),
             Some(found) => Gone::Replaced(found),
             None => Gone::Removed,
@@ -985,6 +1014,17 @@ impl Reader {
         self.state().gone = Some(gone.clone());
         Err(self.gone_error(gone))
     }
+}
+
+/// Runs `work` in `span`, recording there the requests and bytes `count` gained meanwhile.
+async fn stage<T>(span: Span, count: &ReadCount, work: impl Future<Output = T>) -> T {
+    let before = count.usage();
+    let done = work.instrument(span.clone()).await;
+    let after = count.usage();
+    let requests = after.object_reads().saturating_sub(before.object_reads());
+    span.record("requests", requests);
+    span.record("bytes", after.bytes().saturating_sub(before.bytes()));
+    done
 }
 
 /// Whether `interval` has passed since `last`, moving `last` to `now` if so, so that one

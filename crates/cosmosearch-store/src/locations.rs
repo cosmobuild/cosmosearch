@@ -5,7 +5,8 @@ use cosmosearch_core::{ByteRange, ETag, Location};
 use futures_util::stream::BoxStream;
 use futures_util::{StreamExt, future};
 
-use crate::{Error, ObjectInfo, ObjectKey, ReadStore, Result, WriteStore};
+use crate::count::Counting;
+use crate::{Error, ObjectInfo, ObjectKey, ReadCount, ReadStore, Result, WriteStore};
 
 fn prefix_of(location: &Location) -> Result<Option<ObjectKey>> {
     let key = location.prefix_key();
@@ -167,6 +168,19 @@ impl MetadataStore {
     /// The metadata location.
     pub fn location(&self) -> &Location {
         &self.location
+    }
+
+    /// The same store, counting each read made through it in `count`.
+    #[must_use]
+    pub fn counting(&self, count: &ReadCount) -> MetadataStore {
+        MetadataStore {
+            backend: Arc::new(Counting {
+                inner: Arc::clone(&self.backend),
+                count: count.clone(),
+            }),
+            location: self.location.clone(),
+            prefix: self.prefix.clone(),
+        }
     }
 
     pub(crate) fn key(&self, name: &str) -> Result<ObjectKey> {

@@ -42,6 +42,7 @@ mod rerank;
 mod results;
 mod scopes;
 mod snippets;
+mod spans;
 mod stored;
 mod tables;
 
