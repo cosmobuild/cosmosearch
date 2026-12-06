@@ -31,7 +31,7 @@ impl Usage {
         }
     }
 
-    /// Requests that read an object or part of one.
+    /// Requests to storage that read an object, part of one, its details or a listing.
     pub fn object_reads(&self) -> u64 {
         self.object_reads
     }

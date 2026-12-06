@@ -191,6 +191,28 @@ async fn results_of_a_reranker_that_failed_are_not_kept() {
 }
 
 #[tokio::test]
+async fn a_refresh_before_a_call_counts_in_its_usage() {
+    let f = Fixture::new().await;
+    f.index(&[("docs/a.txt", b"refund policy text")]).await;
+    let all = Filter::new();
+    let plain = reader(&f, &Kept::default(), ReaderOptions::new()).await;
+    let every_call = ReaderOptions::new().refresh_interval(Duration::ZERO);
+    let refreshing = reader(&f, &Kept::default(), every_call).await;
+
+    let without = search(&plain, "refund", &all, 10).await.usage();
+    let found = search(&refreshing, "refund", &all, 10).await;
+    assert!(found.usage().object_reads() > without.object_reads());
+    assert!(found.usage().bytes() > without.bytes());
+    let cached = search(&refreshing, "refund", &all, 10).await;
+    assert!(cached.cached());
+    assert!(cached.usage().object_reads() > 0);
+    let hit = found.hits()[0].source();
+    let read = plain.read(hit).await.unwrap().usage();
+    let refreshed = refreshing.read(hit).await.unwrap().usage();
+    assert!(refreshed.object_reads() > read.object_reads());
+}
+
+#[tokio::test]
 async fn once_a_reader_finds_its_index_gone_no_call_answers_from_it() {
     let f = Fixture::new().await;
     f.index(&[("docs/a.txt", b"refund policy text")]).await;

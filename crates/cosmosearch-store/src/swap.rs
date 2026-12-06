@@ -11,7 +11,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::commit::{Confirmed, create_confirmed};
-use crate::{Error, MetadataStore, ObjectKey, Result, ScopedStore, WriteStore};
+use crate::{Error, MetadataStore, ObjectKey, ReadCount, Result, ScopedStore, WriteStore};
 
 const MAX_ROLL_FORWARD: usize = 32;
 
@@ -75,6 +75,12 @@ pub struct IndexHandle {
 impl IndexHandle {
     pub(crate) fn new(store: MetadataStore, id: IndexId) -> Self {
         IndexHandle { store, id }
+    }
+
+    /// The same handle, counting each read made through it in `count`.
+    #[must_use]
+    pub fn counting(&self, count: &ReadCount) -> IndexHandle {
+        IndexHandle::new(self.store.counting(count), self.id.clone())
     }
 
     /// This index's id.

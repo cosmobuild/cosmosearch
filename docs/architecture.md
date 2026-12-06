@@ -304,6 +304,11 @@ flowchart LR
    marks `refunds` for `refund`. `Snippet::excerpt` cuts a passage down to at most N
    characters around its densest run of matches.
 
+**Usage.** A call's usage counts every request it made to storage and the bytes returned,
+including a refresh before it, and the tokens a model read. Each stage runs in a
+debug-level `tracing` span, `refresh`, `lookup`, `rerank` or `passages`, which records its
+requests and bytes, and for `rerank` its tokens.
+
 **Status and coverage.** A search ends `found` if it returned results and `inconclusive` if
 it didn't. Neither is a claim about whether an answer exists. **Coverage** says what the
 search actually looked at: how many files in scope it searched, and how many were pending,

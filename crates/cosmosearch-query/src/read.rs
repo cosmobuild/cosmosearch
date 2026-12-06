@@ -39,7 +39,7 @@ impl Reading {
         self.chunks
     }
 
-    /// What the read cost in storage.
+    /// What the read cost in storage, a refresh before it included.
     pub fn usage(&self) -> Usage {
         self.usage
     }

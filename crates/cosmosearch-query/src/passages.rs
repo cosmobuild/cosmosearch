@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cosmosearch_core::{IndexId, Manifest, ShardEntry, SharedPassages, SourceRef};
+use cosmosearch_store::ReadCount;
 
 use crate::SearchHit;
 use crate::search::ChunkAt;
@@ -25,6 +26,11 @@ pub(crate) struct Passages<'a> {
 }
 
 impl<'a> Passages<'a> {
+    /// The count this call's reads go to.
+    pub(crate) fn counter(&self) -> &ReadCount {
+        self.sources.loader.counter()
+    }
+
     pub(crate) fn new(
         sources: Sources<'a>,
         manifest: &'a Manifest,
