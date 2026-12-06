@@ -815,6 +815,7 @@ impl Reader {
                 Some(Prefixes::EveryWord { min_chars }) => count(min_chars),
                 _ => 0,
             })
+            .number(u64::from(request.query.drops_stopwords()))
             .scope(&request.scope)
             .filter(&request.filter)
             .number(request.budget.shards().map_or(u64::MAX, count))

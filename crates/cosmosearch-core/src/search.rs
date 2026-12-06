@@ -165,6 +165,7 @@ pub struct Query {
     exact_phrases: bool,
     every_word: bool,
     prefixes: Option<Prefixes>,
+    drops_stopwords: bool,
 }
 
 /// Which words of a query match every word they begin, so that `invo` finds `invoice`.
@@ -189,6 +190,7 @@ impl Query {
             exact_phrases: false,
             every_word: false,
             prefixes: None,
+            drops_stopwords: false,
         }
     }
 
@@ -217,6 +219,16 @@ impl Query {
         self
     }
 
+    /// The same query with common words such as `the` and `of` left out of its words outside
+    /// quotes, by the keyword plug-ins that support it, such as BM25 with the word list of
+    /// its language. The last word is kept when read as a prefix, as it may be a longer word
+    /// half typed. Indexes are unchanged.
+    #[must_use]
+    pub fn without_stopwords(mut self) -> Self {
+        self.drops_stopwords = true;
+        self
+    }
+
     /// The text.
     pub fn text(&self) -> &str {
         &self.text
@@ -236,6 +248,11 @@ impl Query {
     pub fn prefixes(&self) -> Option<Prefixes> {
         self.prefixes
     }
+
+    /// Whether keyword plug-ins leave common words out of the words outside quotes.
+    pub fn drops_stopwords(&self) -> bool {
+        self.drops_stopwords
+    }
 }
 
 impl fmt::Debug for Query {
@@ -245,6 +262,7 @@ impl fmt::Debug for Query {
             .field("exact_phrases", &self.exact_phrases)
             .field("every_word", &self.every_word)
             .field("prefixes", &self.prefixes)
+            .field("drops_stopwords", &self.drops_stopwords)
             .finish()
     }
 }

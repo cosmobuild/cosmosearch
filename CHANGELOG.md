@@ -14,6 +14,9 @@ All notable changes are listed here. The format follows
   some characters (`Prefixes::EveryWord`) outside quotes also matches the words it begins,
   in BM25 and in snippet marks. `Bm25::prefix_terms` caps the terms one prefix stands for,
   50 unless set.
+- `Query::without_stopwords`: BM25 leaves the common words of its language out of a query's
+  words outside quotes. Words in phrases, and the last word when read as a prefix, are
+  kept; indexes are unchanged.
 
 ## [0.3.0] - 2026-11-27
 

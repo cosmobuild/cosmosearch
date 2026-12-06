@@ -1082,3 +1082,54 @@ fn words_a_prefix_begins_are_marked() {
     assert_eq!(marked(query), ["Invoices", "invoice"]);
     assert_eq!(marked(Query::new("invoi")), Vec::<&str>::new());
 }
+
+#[tokio::test]
+async fn common_words_are_left_out_on_request_except_in_phrases_and_prefixes() {
+    let handle = index().await;
+    let texts = ["refund policy", "the plan", "theory of the plan"];
+    let segment = store_segment(&handle, "s1", &texts).await;
+    let segments = std::slice::from_ref(&segment);
+    let bm25 = plugin();
+    let found = |query| found_sorted(&bm25, &handle, segments, query);
+    assert_eq!(found(Query::new("the refund")).await, [0, 1, 2]);
+    assert_eq!(
+        found(Query::new("the refund").without_stopwords()).await,
+        [0]
+    );
+    assert_eq!(
+        found(Query::new("The of").without_stopwords()).await,
+        Vec::<u64>::new()
+    );
+    let phrase = Query::new("\"of the\"").with_exact_phrases();
+    assert_eq!(found(phrase.without_stopwords()).await, [2]);
+    let typing = Query::new("the").with_prefixes(Prefixes::LastWord);
+    assert_eq!(found(typing.without_stopwords()).await, [1, 2]);
+    let every = Query::new("the refund").with_prefixes(Prefixes::EveryWord { min_chars: 3 });
+    assert_eq!(found(every.without_stopwords()).await, [0]);
+    let plain = Bm25::plain().unwrap();
+    let plain_segment = store_segment_by(&plain, &handle, "s2", &texts).await;
+    let query = Query::new("the refund").without_stopwords();
+    assert_eq!(
+        found_sorted(&plain, &handle, &[plain_segment], query).await,
+        [0, 1, 2]
+    );
+}
+
+#[test]
+fn left_out_common_words_are_not_marked() {
+    let text = "The refund of the plan";
+    let marked = |query: Query| -> Vec<&str> {
+        plugin()
+            .word_matches(&query, text)
+            .unwrap()
+            .into_iter()
+            .map(|range| text.get(range).unwrap())
+            .collect()
+    };
+    assert_eq!(
+        marked(Query::new("the refund").without_stopwords()),
+        ["refund"]
+    );
+    let phrase = Query::new("\"the refund\"").with_exact_phrases();
+    assert_eq!(marked(phrase.without_stopwords()), ["The", "refund", "the"]);
+}

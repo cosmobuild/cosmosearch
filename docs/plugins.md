@@ -166,8 +166,9 @@ pub trait Index: Send + Sync + fmt::Debug {
   take a place in the results. Read your files through `source`, by byte range; it goes
   through the shared cache when there is one. A keyword index should also honour the
   query's `exact_phrases` (text in double quotes is a phrase), `every_word` (a passage
-  must hold every word) and `prefixes` (which words also match the words they begin);
-  other kinds may ignore them.
+  must hold every word), `prefixes` (which words also match the words they begin) and
+  `drops_stopwords` (common words outside quotes are left out); other kinds may ignore
+  them.
 - **`kind`, `level` and `model_id`** are recorded with every segment. Opening an index whose
   segments need a plug-in the engine wasn't given fails with an error naming it.
 - **`search_settings`** names every setting that changes which hits a search returns, such
