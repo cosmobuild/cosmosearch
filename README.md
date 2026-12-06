@@ -35,7 +35,8 @@ If the index is lost or damaged, you delete it and build it again from the files
   `"ERR_CONN_42"` or `"refund policy"`, must appear in keyword results. With
   `Query::with_every_word`, keyword results hold every word instead of any. With
   `Query::with_prefixes`, the last word or every long enough word also finds the words it
-  begins, so `invo` finds `invoice`.
+  begins, so `invo` finds `invoice`. With `Query::without_stopwords`, words such as `the`
+  and `of` outside quotes are left out.
 - Text, Markdown, HTML, CSV, JSON, Word (`.docx`) and PDF.
 - Embedding and reranking models that run locally on the CPU, or any OpenAI-compatible
   embedding API and `/rerank` API over HTTP.

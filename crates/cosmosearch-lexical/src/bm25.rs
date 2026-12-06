@@ -23,7 +23,9 @@ use tantivy::query::{
     TermQuery,
 };
 use tantivy::schema::{FAST, Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions};
-use tantivy::tokenizer::{LowerCaser, RemoveLongFilter, SimpleTokenizer, Stemmer, TextAnalyzer};
+use tantivy::tokenizer::{
+    LowerCaser, RemoveLongFilter, SimpleTokenizer, Stemmer, StopWordFilter, TextAnalyzer,
+};
 use tantivy::{
     DocId, Index as TantivyIndex, IndexSettings, IndexWriter, ReloadPolicy, Searcher,
     SegmentReader, TantivyDocument, Term,
@@ -102,6 +104,18 @@ impl Analyzer {
             Some(language) => words().filter(Stemmer::new(language.snowball())).build(),
         }
     }
+
+    /// What keeps the words of a text that are not common words of the language; none without
+    /// a language or a word list for it.
+    fn stopwords(self) -> Option<TextAnalyzer> {
+        let filter = StopWordFilter::new(self.0?.snowball())?;
+        Some(
+            TextAnalyzer::builder(SimpleTokenizer::default())
+                .filter(LowerCaser)
+                .filter(filter)
+                .build(),
+        )
+    }
 }
 
 struct Fields {
@@ -162,6 +176,12 @@ fn names(chunks: &[Chunk]) -> Vec<Option<String>> {
 /// For a query made with [`Query::with_prefixes`], a word it reads as a prefix stands for the
 /// indexed words it begins, as the analyzer makes them, at most the first
 /// [`Bm25::prefix_terms`] in order across the segments searched.
+///
+/// For a query made with [`Query::without_stopwords`], the common words of the plug-in's
+/// language, such as `the` and `of` in English, are left out of the words outside quotes,
+/// except the last word when the query reads it as a prefix. The lists are tantivy's, from
+/// Lucene and Snowball; Arabic, Greek, Romanian, Tamil and Turkish have none, and neither
+/// has [`Bm25::plain`], so their queries keep every word.
 ///
 /// Words are split on what is not a letter or digit, lower-cased and reduced to their stems in
 /// one language, English unless [`Bm25::stemmed`] names another. [`Bm25::plain`] leaves words
@@ -248,6 +268,14 @@ impl Bm25 {
     pub fn prefix_terms(mut self, terms: NonZeroUsize) -> Self {
         self.prefix_terms = terms;
         self
+    }
+
+    fn stopwords(&self, query: &Query) -> Option<TextAnalyzer> {
+        if query.drops_stopwords() {
+            self.analyzer.stopwords()
+        } else {
+            None
+        }
     }
 
     fn file_of<'a>(&self, segment: &'a SegmentEntry) -> Option<&'a SegmentFile> {
@@ -430,12 +458,22 @@ struct Wanted {
 }
 
 impl Wanted {
-    fn of(segment: &OpenSegment, query: &Query, name_weight: f32) -> Result<Self, IndexError> {
+    fn of(
+        segment: &OpenSegment,
+        query: &Query,
+        stopwords: Option<TextAnalyzer>,
+        name_weight: f32,
+    ) -> Result<Self, IndexError> {
         let schema = segment.index.schema();
         let field = field(&schema, TEXT)?;
         let name = self::field(&schema, NAME)?;
         let mut analyzer = segment.index.tokenizer_for_field(field).map_err(engine)?;
         let prefix_words = prefix_words(&mut analyzer, query);
+        let (outside, quoted) = parts(query);
+        let mut words: Vec<Term> = outside_words(&mut analyzer, stopwords, &outside, &prefix_words)
+            .iter()
+            .map(|word| Term::from_field_text(field, word))
+            .collect();
         let mut tokens = |text: &str| {
             let mut found = Vec::new();
             analyzer.token_stream(text).process(&mut |token| {
@@ -443,12 +481,6 @@ impl Wanted {
             });
             found
         };
-        let (outside, quoted) = if query.exact_phrases() {
-            split_phrases(query.text())
-        } else {
-            (query.text().to_owned(), Vec::new())
-        };
-        let mut words: Vec<Term> = tokens(&outside).into_iter().map(|(_, term)| term).collect();
         words.sort_unstable();
         words.dedup();
         let prefixes = words
@@ -638,11 +670,7 @@ fn prefix_words(analyzer: &mut TextAnalyzer, query: &Query) -> BTreeSet<String> 
     let Some(prefixes) = query.prefixes() else {
         return BTreeSet::new();
     };
-    let outside = if query.exact_phrases() {
-        split_phrases(query.text()).0
-    } else {
-        query.text().to_owned()
-    };
+    let (outside, _) = parts(query);
     let mut words = Vec::new();
     analyzer.token_stream(&outside).process(&mut |token| {
         let chars = outside
@@ -658,6 +686,44 @@ fn prefix_words(analyzer: &mut TextAnalyzer, query: &Query) -> BTreeSet<String> 
             .map(|(_, word)| word)
             .collect(),
         _ => BTreeSet::new(),
+    }
+}
+
+/// The words of `outside` as `analyzer` makes them, less those `stopwords` drops as common
+/// words, except the last word when it is in `prefixes`, as it may be a longer word half
+/// typed.
+fn outside_words(
+    analyzer: &mut TextAnalyzer,
+    mut stopwords: Option<TextAnalyzer>,
+    outside: &str,
+    prefixes: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut words = Vec::new();
+    analyzer.token_stream(outside).process(&mut |token| {
+        let common = stopwords.as_mut().is_some_and(|stopwords| {
+            let word = outside
+                .get(token.offset_from..token.offset_to)
+                .unwrap_or_default();
+            !stopwords.token_stream(word).advance()
+        });
+        words.push((token.text.clone(), common));
+    });
+    let last = words.len().saturating_sub(1);
+    words
+        .into_iter()
+        .enumerate()
+        .filter(|(at, (word, common))| !common || (*at == last && prefixes.contains(word)))
+        .map(|(_, (word, _))| word)
+        .collect()
+}
+
+/// The text of `query` outside double quotes, and the text inside each pair of them when it
+/// reads them as exact phrases.
+fn parts(query: &Query) -> (String, Vec<&str>) {
+    if query.exact_phrases() {
+        split_phrases(query.text())
+    } else {
+        (query.text().to_owned(), Vec::new())
     }
 }
 
@@ -876,10 +942,16 @@ impl Index for Bm25 {
     fn word_matches(&self, query: &Query, text: &str) -> Option<Vec<Range<usize>>> {
         let mut analyzer = self.analyzer.text_analyzer();
         let prefixes = prefix_words(&mut analyzer, query);
-        let mut wanted = BTreeSet::new();
-        analyzer.token_stream(query.text()).process(&mut |token| {
-            wanted.insert(token.text.clone());
-        });
+        let (outside, quoted) = parts(query);
+        let mut wanted: BTreeSet<String> =
+            outside_words(&mut analyzer, self.stopwords(query), &outside, &prefixes)
+                .into_iter()
+                .collect();
+        for phrase in quoted {
+            analyzer.token_stream(phrase).process(&mut |token| {
+                wanted.insert(token.text.clone());
+            });
+        }
         let mut found = Vec::new();
         if !wanted.is_empty() {
             analyzer.token_stream(text).process(&mut |token| {
@@ -959,7 +1031,7 @@ impl Bm25 {
         let Some(first) = opened.first() else {
             return Ok(Hits::default());
         };
-        let mut wanted = Wanted::of(first, query, self.name_weight)?;
+        let mut wanted = Wanted::of(first, query, self.stopwords(query), self.name_weight)?;
         wanted.expand(&opened, self.prefix_terms.get()).await?;
         if wanted.matches_nothing() {
             return Ok(Hits::default());

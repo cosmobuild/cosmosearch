@@ -127,6 +127,8 @@ async fn a_repeated_search_reads_nothing_and_still_records_heat() {
     assert!(!reader.search(&exact).await.unwrap().cached());
     let every = SearchRequest::new(Query::new("refund").with_every_word());
     assert!(!reader.search(&every).await.unwrap().cached());
+    let fewer = SearchRequest::new(Query::new("refund").without_stopwords());
+    assert!(!reader.search(&fewer).await.unwrap().cached());
     let boosted = |weight| {
         SearchRequest::new(Query::new("refund")).boost(Boost::matching(legal.clone(), weight))
     };
@@ -140,7 +142,7 @@ async fn a_repeated_search_reads_nothing_and_still_records_heat() {
         1.0,
     ));
     assert!(!reader.search(&recent).await.unwrap().cached());
-    assert_eq!(kept.len(), 10);
+    assert_eq!(kept.len(), 11);
 }
 
 #[tokio::test]
